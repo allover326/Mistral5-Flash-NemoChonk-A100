@@ -1472,10 +1472,16 @@ class SparseAttnIndexer(CustomOp):
             )
 
             pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
-            _PACK_SEQ_TRITON_KERNEL.register_warmup(
-                dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
-            )
+            # sm_80 patch: Triton has no fp8e4nv type below sm_89, so the FP8 key
+            # for this warmup does not compile there.
+            if use_fp4_cache or not (
+                current_platform.is_cuda()
+                and not current_platform.has_device_capability(89)
+            ):
+                _PACK_SEQ_TRITON_KERNEL.register_warmup(
+                    dtype=pack_dtype,
+                    pad_value=0 if use_fp4_cache else -float("inf"),
+                )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
             if current_platform.is_rocm():

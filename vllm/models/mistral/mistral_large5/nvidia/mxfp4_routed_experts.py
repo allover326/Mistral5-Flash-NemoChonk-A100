@@ -457,7 +457,8 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        # sm_80 patch: Humming runs these experts on an A100 too (upstream: 90).
+        return 80
 
     @classmethod
     def from_config(  # type: ignore[override]
@@ -499,7 +500,10 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            if current_platform.is_device_capability(90):
+            # sm_80 patch: the A100 takes the Hopper (Humming) path.
+            if current_platform.is_device_capability(
+                90
+            ) or current_platform.is_device_capability(80):
                 if self.packed_routed_experts:
                     return Mxfp4MoEMethod(moe=layer.moe_config)
                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)

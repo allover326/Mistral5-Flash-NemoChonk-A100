@@ -28,8 +28,12 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+    _f32_to_e4m3_u8,
+    _use_sw_fp8_e4m3,
+)
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -129,6 +133,7 @@ def _fused_indexer_q_quant_scale_kernel(
     CLEAR_TOPK: tl.constexpr,
     TOPK_TOKENS: tl.constexpr,
     TOPK_CLEAR_BLOCK_SIZE: tl.constexpr,
+    SW_FP8: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -144,9 +149,12 @@ def _fused_indexer_q_quant_scale_kernel(
         q_scale, quant_scale = _ue8m0_scale_from_amax(
             tl.max(tl.abs(vals)), amax_floor, FP8_MAX
         )
-        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
-            q_fp8_ptr.dtype.element_ty
-        )
+        if SW_FP8:
+            quant = _f32_to_e4m3_u8(tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX))
+        else:
+            quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
+                q_fp8_ptr.dtype.element_ty
+            )
         tl.store(out_base + offsets, quant, mask=mask)
         weight = tl.load(weights_ptr + token * weights_s0 + head).to(tl.float32)
         tl.store(
@@ -210,13 +218,15 @@ def _ml5_indexer_q_quant_scale(
         topk_ptr = q
 
     fp8_min, fp8_max = get_fp8_min_max()
+    sw_fp8 = _use_sw_fp8_e4m3()
+    q_fp8_arg = q_fp8.view(torch.uint8) if sw_fp8 else q_fp8
     _fused_indexer_q_quant_scale_kernel[(num_tokens, n_heads_padded)](
         q,
         q.stride(0),
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8,
+        q_fp8_arg,
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -233,6 +243,7 @@ def _ml5_indexer_q_quant_scale(
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
+        SW_FP8=sw_fp8,
         num_warps=1,
     )
     return q_fp8, weights_out
@@ -272,13 +283,17 @@ def _fp8_quant_and_cache_write(
     MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SW_FP8: tl.constexpr = False,
 ) -> None:
     vals = vals.to(tl.float32)
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    if SW_FP8:
+        k_fp8 = _f32_to_e4m3_u8(tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX))
+    else:
+        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+        k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -315,6 +330,7 @@ def _fused_indexer_k_norm_cache_kernel(
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SW_FP8: tl.constexpr = False,
 ) -> None:
     tok_idx = tl.program_id(0).to(tl.int64)
     slot_idx = tl.load(
@@ -358,6 +374,7 @@ def _fused_indexer_k_norm_cache_kernel(
         INDEXER_CACHE_MX_SCALE,
         FP8_MAX,
         USE_FNUZ,
+        SW_FP8,
     )
 
 
@@ -390,10 +407,15 @@ def _ml5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
+    sw_fp8 = _use_sw_fp8_e4m3()
     cache_fp8_ptr = (
-        indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
-        else indexer_k_cache
+        indexer_k_cache.view(torch.uint8)
+        if sw_fp8
+        else (
+            indexer_k_cache.view(current_platform.fp8_dtype())
+            if indexer_k_cache.dtype == torch.uint8
+            else indexer_k_cache
+        )
     )
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
         torch.int32 if use_mx_scale else torch.float32
@@ -416,6 +438,7 @@ def _ml5_indexer_k_norm_cache_write(
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
         FP8_MAX=float(get_fp8_min_max()[1]),
         USE_FNUZ=current_platform.is_fp8_fnuz(),
+        SW_FP8=sw_fp8,
         num_warps=1,
     )
 
@@ -440,6 +463,90 @@ def _ml5_indexer_k_norm_cache_write_fake(
     )
     return None
 
+
+@triton.jit
+def _ml5_layernorm_3x1024_kernel(
+    x_ptr: tl.tensor,
+    w_ptr: tl.tensor,
+    b_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    x_stride: tl.tensor,
+    out_stride: tl.tensor,
+    eps: tl.tensor,
+    TILE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+) -> None:
+    """Fast 3 x 1024 unmasked BF16 LayerNorm(3072) for indexer q_input_norm."""
+    row = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, TILE)
+    c1 = c0 + TILE
+    c2 = c0 + 2 * TILE
+    H: tl.constexpr = 3 * TILE
+    xp = x_ptr + row * x_stride
+    x0 = tl.load(xp + c0).to(tl.float32)
+    x1 = tl.load(xp + c1).to(tl.float32)
+    x2 = tl.load(xp + c2).to(tl.float32)
+    inv_h = tl.full([], 1.0 / H, tl.float32)
+    mean = tl.sum(x0 + x1 + x2, axis=0) * inv_h
+    d0 = x0 - mean
+    d1 = x1 - mean
+    d2 = x2 - mean
+    var = tl.sum(d0 * d0 + d1 * d1 + d2 * d2, axis=0) * inv_h
+    rstd = tldevice.rsqrt(var + eps)
+    y0 = d0 * rstd * tl.load(w_ptr + c0).to(tl.float32)
+    y1 = d1 * rstd * tl.load(w_ptr + c1).to(tl.float32)
+    y2 = d2 * rstd * tl.load(w_ptr + c2).to(tl.float32)
+    if HAS_BIAS:
+        y0 += tl.load(b_ptr + c0).to(tl.float32)
+        y1 += tl.load(b_ptr + c1).to(tl.float32)
+        y2 += tl.load(b_ptr + c2).to(tl.float32)
+    op = out_ptr + row * out_stride
+    tl.store(op + c0, y0.to(tl.bfloat16))
+    tl.store(op + c1, y1.to(tl.bfloat16))
+    tl.store(op + c2, y2.to(tl.bfloat16))
+
+
+def _ml5_indexer_q_input_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    num_tokens = x.shape[0]
+    if num_tokens == 0:
+        return out
+    has_bias = bias is not None
+    _ml5_layernorm_3x1024_kernel[(num_tokens,)](
+        x,
+        weight,
+        bias if has_bias else weight,
+        out,
+        x.stride(0),
+        out.stride(0),
+        eps,
+        TILE=1024,
+        HAS_BIAS=has_bias,
+        num_warps=8,
+    )
+    return out
+
+
+def _ml5_indexer_q_input_norm_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    del weight, bias, eps
+    return torch.empty_like(x)
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_indexer_q_input_norm",
+    op_func=_ml5_indexer_q_input_norm,
+    fake_impl=_ml5_indexer_q_input_norm_fake,
+)
 
 direct_register_custom_op(
     op_name="mistral_large5_indexer_q_quant_scale",
@@ -655,7 +762,27 @@ class MistralLarge5Indexer(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        q_in = self.q_input_norm(hidden_states)
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 3072
+            and hidden_states.stride(1) == 1
+            and self.q_input_norm.weight is not None
+            and self.q_input_norm.weight.dtype == torch.bfloat16
+            and (
+                self.q_input_norm.bias is None
+                or self.q_input_norm.bias.dtype == torch.bfloat16
+            )
+        ):
+            q_in = torch.ops.vllm.mistral_large5_indexer_q_input_norm(
+                hidden_states,
+                self.q_input_norm.weight,
+                self.q_input_norm.bias,
+                float(self.q_input_norm.eps),
+            )
+        else:
+            q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)
         q = q.view(-1, self.n_heads, self.head_dim)
         kw, _ = self.wk_weights_proj(hidden_states)

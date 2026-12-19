@@ -840,6 +840,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(HummingExpertsBase):
+    # Optional post-sum RMSNorm module (fused into moe_fused_mul_sum on TP=1
+    # single-GPU deployments, avoiding a separate norm launch and global R/W).
+    post_sum_rms_norm: torch.nn.Module | None = None
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -1041,6 +1045,10 @@ class HummingIndexedExperts(HummingExpertsBase):
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
         if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            assert self.post_sum_rms_norm is None, (
+                "post_gemm2_hook and post_sum_rms_norm are mutually exclusive; "
+                "a hook attached after loading would skip the fused norm."
+            )
             if valid_tokens is not None:
                 raise NotImplementedError(
                     "post_gemm2_hook does not support deferred-globalization dispatch."
@@ -1050,6 +1058,24 @@ class HummingIndexedExperts(HummingExpertsBase):
                     buffers["down_output"], topk_weights, topk_ids, expert_map
                 ),
                 output,
+            )
+            return
+
+        post_norm = self.post_sum_rms_norm
+        if post_norm is not None:
+            if valid_tokens is not None:
+                raise NotImplementedError(
+                    "post_sum_rms_norm does not support deferred-globalization dispatch."
+                )
+            moe_fused_mul_sum(
+                inputs=buffers["down_output"].view(*topk_ids.shape, -1),
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+                outputs=output,
+                num_valid_tokens=None,
+                rms_norm_weight=post_norm.weight.data,
+                rms_norm_eps=post_norm.variance_epsilon,
             )
             return
 

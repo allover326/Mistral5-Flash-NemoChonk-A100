@@ -78,6 +78,7 @@ class GateLinear(ReplicatedLinear):
     ):
         is_hopper = current_platform.is_device_capability((9, 0))
         is_blackwell = current_platform.is_device_capability_family(100)
+        is_ampere = current_platform.is_device_capability((8, 0))
         cdna_version = 0
         if current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version
@@ -90,10 +91,21 @@ class GateLinear(ReplicatedLinear):
             and not bias
             and not batch_invariant
         )
+        can_use_sm80_bf16_router = (
+            current_platform.is_cuda()
+            and is_ampere
+            and not bias
+            and not batch_invariant
+            and input_size % 8 == 0
+        )
 
         # If fp32 compute is required and no specialized kernel is available,
         # store weights in fp32 so the fallback linear path computes in fp32.
-        if force_fp32_compute and not can_use_specialized_kernels:
+        if (
+            force_fp32_compute
+            and not can_use_specialized_kernels
+            and not can_use_sm80_bf16_router
+        ):
             params_dtype = torch.float32
 
         super().__init__(
@@ -158,6 +170,14 @@ class GateLinear(ReplicatedLinear):
         )
         self.allow_cublas_router_gemm = (
             self._router_gemm_cublas_capable
+            and self.weight.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+        )
+        self._sm80_bf16_router_capable = (
+            can_use_sm80_bf16_router and self.is_unquantized
+        )
+        self.allow_sm80_bf16_router_gemm = (
+            self._sm80_bf16_router_capable
             and self.weight.dtype == torch.bfloat16
             and self.out_dtype == torch.float32
         )
@@ -269,6 +289,13 @@ class GateLinear(ReplicatedLinear):
         ):
             self.allow_cublas_router_gemm = self.weight.dtype == torch.bfloat16
 
+        if (
+            not self.allow_sm80_bf16_router_gemm
+            and self._sm80_bf16_router_capable
+            and out_dtype == torch.float32
+        ):
+            self.allow_sm80_bf16_router_gemm = self.weight.dtype == torch.bfloat16
+
         # out_dtype may start as None -> recompute eligibility here
         self.allow_rocm_bf16x3_router_gemm = (
             self._rocm_bf16x3_weight_eligible and out_dtype == torch.float32
@@ -375,7 +402,15 @@ class GateLinear(ReplicatedLinear):
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
 
-        # Tier 6: cuBLAS bf16→fp32
+        # Tier 6: cuBLAS bf16→fp32 (with sm_80 small-M Triton GEMV dispatch)
+        if (
+            self.allow_sm80_bf16_router_gemm
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+        ):
+            output = torch.ops.vllm.sm80_bf16_router_gemv(x, self.weight)
+            return self._return(output)
+
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
             if self.cdna_version >= 4:
                 output = torch.ops.vllm.fp32_router_gemm_dispatch(x, self.weight, False)

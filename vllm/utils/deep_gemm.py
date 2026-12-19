@@ -24,7 +24,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
+from vllm.utils import mqa_logits_torch as torch_mqa_logits
 from vllm.utils.import_utils import has_deep_gemm
+from vllm.utils.mqa_logits_torch import use_torch_mqa_logits
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -775,6 +777,17 @@ def fp8_fp4_mqa_logits(
         zero, and the tail is not cleaned.
 
     """
+    if use_torch_mqa_logits():
+        # sm_80 patch: DeepGEMM has no MQA-logits kernels below SM90.
+        return torch_mqa_logits.fp8_mqa_logits(
+            q,
+            kv,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_seqlen_k,
+            logits_dtype=logits_dtype,
+        )
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
@@ -832,6 +845,9 @@ def get_paged_mqa_logits_metadata(
         to schedule work across SMs.
 
     """
+    if use_torch_mqa_logits():
+        # sm_80 patch: the torch MQA logits schedule nothing.
+        return torch.zeros((1, 2), dtype=torch.int32, device=context_lens.device)
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
         return _missing()
@@ -886,6 +902,18 @@ def fp8_fp4_paged_mqa_logits(
         row's context length are not cleaned.
 
     """
+    if use_torch_mqa_logits():
+        # sm_80 patch: DeepGEMM has no MQA-logits kernels below SM90.
+        return torch_mqa_logits.fp8_paged_mqa_logits(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            logits_dtype=logits_dtype,
+            indices=indices,
+        )
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing()

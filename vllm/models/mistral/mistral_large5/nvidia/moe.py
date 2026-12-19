@@ -10,8 +10,10 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -45,7 +47,38 @@ from vllm.triton_utils import tl, triton
 
 RouterBiasSpace = Literal["logit", "score"]
 
+logger = init_logger(__name__)
+
 _INT64_MIN = tl.constexpr(-(2**63))
+
+_FUSED_ROUTED_NORM_SEEN: set[int] = set()
+_FUSED_ROUTED_NORM_ATTACHED: set[int] = set()
+_FUSED_ROUTED_NORM_SKIP_REASONS: dict[str, int] = {}
+_FUSED_ROUTED_NORM_LOGGED: bool = False
+
+
+def _maybe_log_fused_routed_norm_summary() -> None:
+    global _FUSED_ROUTED_NORM_LOGGED
+    if _FUSED_ROUTED_NORM_LOGGED or not _FUSED_ROUTED_NORM_SEEN:
+        return
+    _FUSED_ROUTED_NORM_LOGGED = True
+    n_att = len(_FUSED_ROUTED_NORM_ATTACHED)
+    n_seen = len(_FUSED_ROUTED_NORM_SEEN)
+    if _FUSED_ROUTED_NORM_SKIP_REASONS:
+        logger.info(
+            "MistralLatentMoE: fused routed_expert_norm into "
+            "HummingIndexedExperts on %d/%d layers (skipped: %s)",
+            n_att,
+            n_seen,
+            dict(_FUSED_ROUTED_NORM_SKIP_REASONS),
+        )
+    else:
+        logger.info(
+            "MistralLatentMoE: fused routed_expert_norm into "
+            "HummingIndexedExperts on %d/%d layers",
+            n_att,
+            n_seen,
+        )
 
 
 @triton.jit(do_not_specialize=["logits_stride", "routed_scale"])
@@ -164,6 +197,8 @@ def sigmoid_bias_routing(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Custom routing function for `FusedMoEFactory` matching ML5 training."""
     del hidden_states
+    if not _FUSED_ROUTED_NORM_LOGGED and _FUSED_ROUTED_NORM_SEEN:
+        _maybe_log_fused_routed_norm_summary()
     assert renormalize, "ML5 sigmoid routing always renormalizes top-k weights"
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
@@ -262,7 +297,11 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
             quant_config is not None
             and moe_config.moe_backend == "auto"
             and current_platform.is_cuda()
-            and current_platform.is_device_capability(90)
+            # sm_80 patch: the A100 takes the Hopper (Humming) path.
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability(80)
+            )
         ):
             moe_config.moe_backend = "humming"
         if (
@@ -371,6 +410,7 @@ class MistralLatentMoE(nn.Module):
         )
         self.latent_size = latent_size
         self.hidden_size = hidden_size
+        self._fused_routed_norm = False
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
@@ -379,6 +419,66 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
+
+    def process_weights_after_loading(self) -> None:
+        """Fuse `routed_expert_norm` into `HummingIndexedExperts` mul-sum when
+        running single-rank (no TP/EP/DP/SP reduction between experts and norm).
+        """
+        global _FUSED_ROUTED_NORM_LOGGED
+        self._fused_routed_norm = False
+        lid = id(self)
+        _FUSED_ROUTED_NORM_SEEN.add(lid)
+        _FUSED_ROUTED_NORM_ATTACHED.discard(lid)
+        _FUSED_ROUTED_NORM_LOGGED = False
+
+        def _skip(reason: str) -> None:
+            _FUSED_ROUTED_NORM_SKIP_REASONS[reason] = (
+                _FUSED_ROUTED_NORM_SKIP_REASONS.get(reason, 0) + 1
+            )
+
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        if routed_experts is None:
+            _skip("no_routed_experts")
+            return
+        quant_method = getattr(routed_experts, "quant_method", None)
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        experts = None if moe_kernel is None else moe_kernel.fused_experts
+        if experts is None:
+            _skip("no_moe_kernel")
+            return
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            HummingIndexedExperts,
+        )
+
+        if not isinstance(experts, HummingIndexedExperts):
+            _skip(f"experts={type(experts).__name__}")
+            return
+        if experts.post_gemm2_hook is not None:
+            _skip("post_gemm2_hook")
+            return
+        p = self.experts.moe_config.moe_parallel_config
+        if (
+            p.tp_size != 1
+            or p.ep_size != 1
+            or p.dp_size != 1
+            or p.pcp_size != 1
+            or p.sp_size != 1
+        ):
+            _skip("distributed")
+            return
+        norm = self.routed_expert_norm
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            or not norm.has_weight
+            or norm.variance_size_override is not None
+            or self.latent_size > 4096
+            or norm.weight.dtype not in (torch.bfloat16, torch.float16)
+        ):
+            _skip("norm_guard")
+            return
+        experts.post_sum_rms_norm = norm
+        self._fused_routed_norm = True
+        _FUSED_ROUTED_NORM_ATTACHED.add(lid)
 
     def routed_prologue(
         self,
@@ -424,7 +524,8 @@ class MistralLatentMoE(nn.Module):
         """All-reduce if needed, apply latent norm, and project back to hidden_size."""
         if not reduced:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
+        if not self._fused_routed_norm:
+            routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
 
@@ -447,7 +548,8 @@ class MistralLatentMoE(nn.Module):
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
+        if not self._fused_routed_norm:
+            routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output

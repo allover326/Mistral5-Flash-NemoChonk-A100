@@ -237,6 +237,136 @@ def _fused_wide_read_rms_norm_kernel(
         )
 
 
+@triton.jit
+def _fused_wide_read_rms_norm_tiled3_kernel(
+    streams_ptr: tl.tensor,
+    read_logit_ptr: tl.tensor,
+    weight_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    read_logit2_ptr: tl.tensor,
+    weight2_ptr: tl.tensor,
+    out2_ptr: tl.tensor,
+    update_ptr: tl.tensor,
+    extra_update_ptr: tl.tensor,
+    write_logit_ptr: tl.tensor,
+    retention_logit_ptr: tl.tensor,
+    new_streams_ptr: tl.tensor,
+    streams_row_stride: tl.tensor,
+    out_row_stride: tl.tensor,
+    out2_row_stride: tl.tensor,
+    update_row_stride: tl.tensor,
+    extra_update_row_stride: tl.tensor,
+    eps: tl.tensor,
+    eps2: tl.tensor,
+    max_forget: tl.tensor,
+    NUM_STREAMS: tl.constexpr,
+    TILE: tl.constexpr,
+    STORE_NORMED: tl.constexpr,
+    READ2: tl.constexpr,
+    STORE_NORMED2: tl.constexpr,
+    WRITE: tl.constexpr,
+    EXTRA_UPDATE: tl.constexpr,
+) -> None:
+    """Exact 3 x TILE unmasked wide-residual write+read+RMSNorm (e.g. 3 x 1024 = 3072).
+
+    Bit-identical to `_fused_wide_read_rms_norm_kernel` (0 BF16 ULP diff) while
+    eliminating the 25% masked-off lanes of BLOCK_SIZE=4096 and halving CTA size
+    from 16 to 8 warps on sm_80.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, TILE)
+    c1 = c0 + TILE
+    c2 = c0 + 2 * TILE
+    H: tl.constexpr = 3 * TILE
+    row_ptr = streams_ptr + row * streams_row_stride
+    new_row_ptr = new_streams_ptr + row * (H * NUM_STREAMS)
+    if WRITE:
+        u_row = update_ptr + row * update_row_stride
+        u0 = tl.load(u_row + c0).to(tl.float32)
+        u1 = tl.load(u_row + c1).to(tl.float32)
+        u2 = tl.load(u_row + c2).to(tl.float32)
+        if EXTRA_UPDATE:
+            eu_row = extra_update_ptr + row * extra_update_row_stride
+            u0 += tl.load(eu_row + c0).to(tl.float32)
+            u1 += tl.load(eu_row + c1).to(tl.float32)
+            u2 += tl.load(eu_row + c2).to(tl.float32)
+    m0 = tl.zeros([TILE], dtype=tl.float32)
+    m1 = tl.zeros([TILE], dtype=tl.float32)
+    m2 = tl.zeros([TILE], dtype=tl.float32)
+    n0 = tl.zeros([TILE], dtype=tl.float32)
+    n1 = tl.zeros([TILE], dtype=tl.float32)
+    n2 = tl.zeros([TILE], dtype=tl.float32)
+    for s in tl.static_range(NUM_STREAMS):
+        sp = row_ptr + s * H
+        x0 = tl.load(sp + c0)
+        x1 = tl.load(sp + c1)
+        x2 = tl.load(sp + c2)
+        if WRITE:
+            write = tl.sigmoid(tl.load(write_logit_ptr + s)) * 2.0
+            ret = tl.fma(
+                tl.sigmoid(-tl.load(retention_logit_ptr + s)), -max_forget, 1.0
+            )
+            x0 = tl.fma(u0, write, x0.to(tl.float32) * ret).to(x0.dtype)
+            x1 = tl.fma(u1, write, x1.to(tl.float32) * ret).to(x1.dtype)
+            x2 = tl.fma(u2, write, x2.to(tl.float32) * ret).to(x2.dtype)
+            np = new_row_ptr + s * H
+            tl.store(np + c0, x0)
+            tl.store(np + c1, x1)
+            tl.store(np + c2, x2)
+        logit = tl.load(read_logit_ptr + s).to(tl.float32)
+        factor = (
+            tldevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + tldevice.exp(-logit))
+            .to(x0.dtype)
+            .to(tl.float32)
+        )
+        m0 = tl.fma(factor, x0.to(tl.float32), m0)
+        m1 = tl.fma(factor, x1.to(tl.float32), m1)
+        m2 = tl.fma(factor, x2.to(tl.float32), m2)
+        if READ2:
+            logit2 = tl.load(read_logit2_ptr + s).to(tl.float32)
+            factor2 = (
+                tldevice.div_rn(
+                    tl.full([], 1.0, tl.float32), 1.0 + tldevice.exp(-logit2)
+                )
+                .to(x0.dtype)
+                .to(tl.float32)
+            )
+            n0 = tl.fma(factor2, x0.to(tl.float32), n0)
+            n1 = tl.fma(factor2, x1.to(tl.float32), n1)
+            n2 = tl.fma(factor2, x2.to(tl.float32), n2)
+
+    if STORE_NORMED:
+        w0 = tl.load(weight_ptr + c0)
+        w1 = tl.load(weight_ptr + c1)
+        w2 = tl.load(weight_ptr + c2)
+        m0 = m0.to(w0.dtype).to(tl.float32)
+        m1 = m1.to(w1.dtype).to(tl.float32)
+        m2 = m2.to(w2.dtype).to(tl.float32)
+        var = tldevice.div_rn(
+            tl.sum(m0 * m0 + m1 * m1 + m2 * m2, axis=0), tl.full([], H, tl.float32)
+        )
+        rstd = tldevice.rsqrt(var + eps)
+        op = out_ptr + row * out_row_stride
+        tl.store(op + c0, (m0 * rstd * w0.to(tl.float32)).to(w0.dtype))
+        tl.store(op + c1, (m1 * rstd * w1.to(tl.float32)).to(w1.dtype))
+        tl.store(op + c2, (m2 * rstd * w2.to(tl.float32)).to(w2.dtype))
+    if READ2 and STORE_NORMED2:
+        w0 = tl.load(weight2_ptr + c0)
+        w1 = tl.load(weight2_ptr + c1)
+        w2 = tl.load(weight2_ptr + c2)
+        n0 = n0.to(w0.dtype).to(tl.float32)
+        n1 = n1.to(w1.dtype).to(tl.float32)
+        n2 = n2.to(w2.dtype).to(tl.float32)
+        var2 = tldevice.div_rn(
+            tl.sum(n0 * n0 + n1 * n1 + n2 * n2, axis=0), tl.full([], H, tl.float32)
+        )
+        rstd2 = tldevice.rsqrt(var2 + eps2)
+        op2 = out2_ptr + row * out2_row_stride
+        tl.store(op2 + c0, (n0 * rstd2 * w0.to(tl.float32)).to(w0.dtype))
+        tl.store(op2 + c1, (n1 * rstd2 * w1.to(tl.float32)).to(w1.dtype))
+        tl.store(op2 + c2, (n2 * rstd2 * w2.to(tl.float32)).to(w2.dtype))
+
+
 _Outputs = tuple[
     torch.Tensor,
     torch.Tensor,
@@ -379,6 +509,46 @@ def _fused_wide_write_read_rms_norm(
         if quantize2
         else num_tokens
     )
+    launch_pdl = current_platform.is_arch_support_pdl()
+    if (
+        hidden_size == 3072
+        and not quantize
+        and not quantize2
+        and not launch_pdl
+        and streams.is_cuda
+    ):
+        _fused_wide_read_rms_norm_tiled3_kernel[(num_tokens,)](
+            streams,
+            read_logit,
+            weight,
+            out,
+            read_logit2,
+            weight2,
+            out2,
+            update,
+            update if extra_update is None else extra_update,
+            write_logit if write else read_logit,
+            retention_logit if write else read_logit,
+            new_streams if write else streams,
+            streams.stride(0),
+            out.stride(0),
+            out2.stride(0),
+            update.stride(0),
+            0 if extra_update is None else extra_update.stride(0),
+            eps,
+            eps2,
+            max_forget if write else 0.0,
+            NUM_STREAMS=num_streams,
+            TILE=1024,
+            STORE_NORMED=store_normed,
+            READ2=read2,
+            STORE_NORMED2=read2 and store_normed2,
+            WRITE=write,
+            EXTRA_UPDATE=extra_update is not None,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        return outputs
     block_size = triton.next_power_of_2(hidden_size)
     _fused_wide_read_rms_norm_kernel[(num_rows,)](
         streams,
@@ -416,7 +586,7 @@ def _fused_wide_write_read_rms_norm(
         QUANTIZE2=read2 and quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
-        launch_pdl=current_platform.is_arch_support_pdl(),
+        launch_pdl=launch_pdl,
         num_warps=min(max(block_size // 256, 4), 16),
         enable_fp_fusion=False,
     )

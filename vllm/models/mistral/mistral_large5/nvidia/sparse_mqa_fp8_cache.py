@@ -11,11 +11,51 @@ import math
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 FP8_ROW_BYTES = 528
 _HEAD_SIZE = 256
 _GROUP = 128
+
+
+def _use_sw_fp8_e4m3() -> bool:
+    """Triton has no `fp8e4nv` type below sm_89; use exact bit-level emulation."""
+    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
+
+
+@triton.jit
+def _f32_to_e4m3_u8(x: tl.tensor) -> tl.tensor:
+    """Exact IEEE-754 RNE float32 -> FP8 e4m3fn (uint8), saturating to +-448.0.
+
+    Bit-identical to SM89+ hardware `float8e4nv` conversion for all finite
+    float32 inputs (normals, subnormals, ties-to-even, signed zeros) and NaN.
+    """
+    x = x.to(tl.float32)
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    clamped = tl.minimum(abs_bits, 0x43E00000)  # 448.0
+    # Normals (|x| >= 2^-6): rebias -120 and RNE round bits [19:0].
+    rebiased = clamped - 0x3C000000
+    normal = (rebiased + 0x7FFFF + ((rebiased >> 20) & 1)) >> 20
+    # Subnormals & zero (|x| < 2^-6): hardware FP32 RNE via + 2^14 (ULP = 2^-9).
+    subnormal = (
+        clamped.to(tl.float32, bitcast=True) + 16384.0
+    ).to(tl.uint32, bitcast=True) - 0x46800000
+    mag = tl.where(
+        is_nan, 0x7F, tl.where(clamped >= 0x3C800000, normal, subnormal)
+    )
+    return (sign | mag).to(tl.uint8)
+
+
+@triton.jit
+def _e4m3_to_f16_div256(byte: tl.tensor) -> tl.tensor:
+    """Exact FP8 e4m3fn (uint8) -> FP16 * 2^-8 for all 254 finite byte values."""
+    x = byte.to(tl.uint16)
+    bits = ((x & 0x80) << 8) | ((x & 0x7F) << 7)
+    return bits.to(tl.float16, bitcast=True)
 
 
 @triton.jit
@@ -32,6 +72,7 @@ def _write_fp8_rows_kernel(
     HEAD_SIZE: tl.constexpr,
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
+    SW_FP8: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
@@ -58,10 +99,17 @@ def _write_fp8_rows_kernel(
                 tl.float32, bitcast=True
             )
             quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+            if SW_FP8:
+                quant_u8 = _f32_to_e4m3_u8(tl.clamp(x * quant_scale, -448.0, 448.0))
+            else:
+                quant_u8 = (
+                    tl.clamp(x * quant_scale, -448.0, 448.0)
+                    .to(tl.float8e4nv)
+                    .to(tl.uint8, bitcast=True)
+                )
             tl.store(
                 row + part * HEAD_SIZE + group * GROUP + cols,
-                quant.to(tl.uint8, bitcast=True),
+                quant_u8,
             )
             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
 
@@ -109,5 +157,6 @@ def write_fp8_rows(
         HEAD_SIZE=_HEAD_SIZE,
         GROUP=_GROUP,
         ROW_BYTES=FP8_ROW_BYTES,
+        SW_FP8=_use_sw_fp8_e4m3(),
         num_warps=1,
     )

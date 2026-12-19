@@ -14,6 +14,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.flashinfer import (
     flashinfer_bf16_mm,
     is_flashinfer_bf16_gemm_supported,
@@ -643,9 +644,352 @@ direct_register_custom_op(
 )
 
 
+@functools.cache
+def _is_sm80() -> bool:
+    return (
+        HAS_TRITON
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability((8, 0))
+    )
+
+
+# Up to the experts' 768 x 3,072 projections. The 3,072 x 1,536 output projection of the linear attention ties with
+# cuBLAS at 4 rows, so it stays there.
+_SM80_SKINNY_MAX_WEIGHT_ELEMS = 3_000_000
+# Measured on the A100 (evidence/tg-20261219/gemv-window-0007.log): past 4 rows cuBLAS is as fast or faster for
+# every BF16-out shape, the 132-column one included.
+_SM80_SKINNY_DEFAULT_MAX_M = 4
+# Past 8 rows torch.mm(bf16, bf16, out fp32), the fork's own path on SM90 and later, is faster (8 us against 15 at
+# 16 rows).
+_SM80_ROUTER_MAX_M = 8
+
+
+@triton.jit
+def _sm80_bf16_gemv_1d_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_wn,
+    stride_om,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    OUT_FP32: tl.constexpr,
+    K_DIVISIBLE: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+
+    m0 = pid_m * BM
+    n0 = pid_n * BN
+    k_base = tl.arange(0, BK)
+
+    nv0 = n0 < N
+    w0_base = w_ptr + n0.to(tl.int64) * stride_wn
+    if BN == 2:
+        nv1 = (n0 + 1) < N
+        w1_base = w_ptr + (n0 + 1).to(tl.int64) * stride_wn
+
+    if BM == 1:
+        v0 = m0 < M
+        x0_base = x_ptr + m0.to(tl.int64) * stride_xm
+        a00 = tl.zeros((BK,), dtype=tl.float32)
+        if BN == 2:
+            a01 = tl.zeros((BK,), dtype=tl.float32)
+        for k0 in range(0, K, BK):
+            k_offs = k0 + k_base
+            if K_DIVISIBLE:
+                x0 = tl.load(x0_base + k_offs, mask=v0, other=0.0).to(tl.float32)
+                w0 = tl.load(w0_base + k_offs, mask=nv0, other=0.0).to(tl.float32)
+                a00 += w0 * x0
+                if BN == 2:
+                    w1 = tl.load(w1_base + k_offs, mask=nv1, other=0.0).to(tl.float32)
+                    a01 += w1 * x0
+            else:
+                km = k_offs < K
+                x0 = tl.load(x0_base + k_offs, mask=v0 & km, other=0.0).to(tl.float32)
+                w0 = tl.load(w0_base + k_offs, mask=nv0 & km, other=0.0).to(tl.float32)
+                a00 += w0 * x0
+                if BN == 2:
+                    w1 = tl.load(w1_base + k_offs, mask=nv1 & km, other=0.0).to(tl.float32)
+                    a01 += w1 * x0
+        r00 = tl.sum(a00, axis=0)
+        if not OUT_FP32:
+            r00 = r00.to(tl.bfloat16)
+        tl.store(out_ptr + m0.to(tl.int64) * stride_om + n0, r00, mask=v0 & nv0)
+        if BN == 2:
+            r01 = tl.sum(a01, axis=0)
+            if not OUT_FP32:
+                r01 = r01.to(tl.bfloat16)
+            tl.store(
+                out_ptr + m0.to(tl.int64) * stride_om + (n0 + 1),
+                r01,
+                mask=v0 & nv1,
+            )
+        return
+
+    if BM == 4:
+        v0 = (m0 + 0) < M
+        v1 = (m0 + 1) < M
+        v2 = (m0 + 2) < M
+        v3 = (m0 + 3) < M
+        x0_base = x_ptr + (m0 + 0).to(tl.int64) * stride_xm
+        x1_base = x_ptr + (m0 + 1).to(tl.int64) * stride_xm
+        x2_base = x_ptr + (m0 + 2).to(tl.int64) * stride_xm
+        x3_base = x_ptr + (m0 + 3).to(tl.int64) * stride_xm
+
+        a00 = tl.zeros((BK,), dtype=tl.float32)
+        a10 = tl.zeros((BK,), dtype=tl.float32)
+        a20 = tl.zeros((BK,), dtype=tl.float32)
+        a30 = tl.zeros((BK,), dtype=tl.float32)
+        if BN == 2:
+            a01 = tl.zeros((BK,), dtype=tl.float32)
+            a11 = tl.zeros((BK,), dtype=tl.float32)
+            a21 = tl.zeros((BK,), dtype=tl.float32)
+            a31 = tl.zeros((BK,), dtype=tl.float32)
+
+        for k0 in range(0, K, BK):
+            k_offs = k0 + k_base
+            if K_DIVISIBLE:
+                x0 = tl.load(x0_base + k_offs, mask=v0, other=0.0).to(tl.float32)
+                x1 = tl.load(x1_base + k_offs, mask=v1, other=0.0).to(tl.float32)
+                x2 = tl.load(x2_base + k_offs, mask=v2, other=0.0).to(tl.float32)
+                x3 = tl.load(x3_base + k_offs, mask=v3, other=0.0).to(tl.float32)
+                w0 = tl.load(w0_base + k_offs, mask=nv0, other=0.0).to(tl.float32)
+                a00 += w0 * x0
+                a10 += w0 * x1
+                a20 += w0 * x2
+                a30 += w0 * x3
+                if BN == 2:
+                    w1 = tl.load(w1_base + k_offs, mask=nv1, other=0.0).to(tl.float32)
+                    a01 += w1 * x0
+                    a11 += w1 * x1
+                    a21 += w1 * x2
+                    a31 += w1 * x3
+            else:
+                km = k_offs < K
+                x0 = tl.load(x0_base + k_offs, mask=v0 & km, other=0.0).to(tl.float32)
+                x1 = tl.load(x1_base + k_offs, mask=v1 & km, other=0.0).to(tl.float32)
+                x2 = tl.load(x2_base + k_offs, mask=v2 & km, other=0.0).to(tl.float32)
+                x3 = tl.load(x3_base + k_offs, mask=v3 & km, other=0.0).to(tl.float32)
+                w0 = tl.load(w0_base + k_offs, mask=nv0 & km, other=0.0).to(tl.float32)
+                a00 += w0 * x0
+                a10 += w0 * x1
+                a20 += w0 * x2
+                a30 += w0 * x3
+                if BN == 2:
+                    w1 = tl.load(w1_base + k_offs, mask=nv1 & km, other=0.0).to(tl.float32)
+                    a01 += w1 * x0
+                    a11 += w1 * x1
+                    a21 += w1 * x2
+                    a31 += w1 * x3
+
+        r00 = tl.sum(a00, axis=0)
+        r10 = tl.sum(a10, axis=0)
+        r20 = tl.sum(a20, axis=0)
+        r30 = tl.sum(a30, axis=0)
+        if not OUT_FP32:
+            r00 = r00.to(tl.bfloat16)
+            r10 = r10.to(tl.bfloat16)
+            r20 = r20.to(tl.bfloat16)
+            r30 = r30.to(tl.bfloat16)
+        tl.store(out_ptr + (m0 + 0).to(tl.int64) * stride_om + n0, r00, mask=v0 & nv0)
+        tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + n0, r10, mask=v1 & nv0)
+        tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + n0, r20, mask=v2 & nv0)
+        tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + n0, r30, mask=v3 & nv0)
+        if BN == 2:
+            r01 = tl.sum(a01, axis=0)
+            r11 = tl.sum(a11, axis=0)
+            r21 = tl.sum(a21, axis=0)
+            r31 = tl.sum(a31, axis=0)
+            if not OUT_FP32:
+                r01 = r01.to(tl.bfloat16)
+                r11 = r11.to(tl.bfloat16)
+                r21 = r21.to(tl.bfloat16)
+                r31 = r31.to(tl.bfloat16)
+            tl.store(out_ptr + (m0 + 0).to(tl.int64) * stride_om + (n0 + 1), r01, mask=v0 & nv1)
+            tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + (n0 + 1), r11, mask=v1 & nv1)
+            tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + (n0 + 1), r21, mask=v2 & nv1)
+            tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + (n0 + 1), r31, mask=v3 & nv1)
+        return
+
+    v0 = (m0 + 0) < M
+    v1 = (m0 + 1) < M
+    v2 = (m0 + 2) < M
+    v3 = (m0 + 3) < M
+    v4 = (m0 + 4) < M
+    v5 = (m0 + 5) < M
+    v6 = (m0 + 6) < M
+    v7 = (m0 + 7) < M
+    x0_base = x_ptr + (m0 + 0).to(tl.int64) * stride_xm
+    x1_base = x_ptr + (m0 + 1).to(tl.int64) * stride_xm
+    x2_base = x_ptr + (m0 + 2).to(tl.int64) * stride_xm
+    x3_base = x_ptr + (m0 + 3).to(tl.int64) * stride_xm
+    x4_base = x_ptr + (m0 + 4).to(tl.int64) * stride_xm
+    x5_base = x_ptr + (m0 + 5).to(tl.int64) * stride_xm
+    x6_base = x_ptr + (m0 + 6).to(tl.int64) * stride_xm
+    x7_base = x_ptr + (m0 + 7).to(tl.int64) * stride_xm
+
+    a0 = tl.zeros((BK,), dtype=tl.float32)
+    a1 = tl.zeros((BK,), dtype=tl.float32)
+    a2 = tl.zeros((BK,), dtype=tl.float32)
+    a3 = tl.zeros((BK,), dtype=tl.float32)
+    a4 = tl.zeros((BK,), dtype=tl.float32)
+    a5 = tl.zeros((BK,), dtype=tl.float32)
+    a6 = tl.zeros((BK,), dtype=tl.float32)
+    a7 = tl.zeros((BK,), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        k_offs = k0 + k_base
+        if K_DIVISIBLE:
+            w0 = tl.load(w0_base + k_offs, mask=nv0, other=0.0).to(tl.float32)
+            x0 = tl.load(x0_base + k_offs, mask=v0, other=0.0).to(tl.float32)
+            x1 = tl.load(x1_base + k_offs, mask=v1, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_base + k_offs, mask=v2, other=0.0).to(tl.float32)
+            x3 = tl.load(x3_base + k_offs, mask=v3, other=0.0).to(tl.float32)
+            x4 = tl.load(x4_base + k_offs, mask=v4, other=0.0).to(tl.float32)
+            x5 = tl.load(x5_base + k_offs, mask=v5, other=0.0).to(tl.float32)
+            x6 = tl.load(x6_base + k_offs, mask=v6, other=0.0).to(tl.float32)
+            x7 = tl.load(x7_base + k_offs, mask=v7, other=0.0).to(tl.float32)
+        else:
+            km = k_offs < K
+            w0 = tl.load(w0_base + k_offs, mask=nv0 & km, other=0.0).to(tl.float32)
+            x0 = tl.load(x0_base + k_offs, mask=v0 & km, other=0.0).to(tl.float32)
+            x1 = tl.load(x1_base + k_offs, mask=v1 & km, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_base + k_offs, mask=v2 & km, other=0.0).to(tl.float32)
+            x3 = tl.load(x3_base + k_offs, mask=v3 & km, other=0.0).to(tl.float32)
+            x4 = tl.load(x4_base + k_offs, mask=v4 & km, other=0.0).to(tl.float32)
+            x5 = tl.load(x5_base + k_offs, mask=v5 & km, other=0.0).to(tl.float32)
+            x6 = tl.load(x6_base + k_offs, mask=v6 & km, other=0.0).to(tl.float32)
+            x7 = tl.load(x7_base + k_offs, mask=v7 & km, other=0.0).to(tl.float32)
+        a0 += w0 * x0
+        a1 += w0 * x1
+        a2 += w0 * x2
+        a3 += w0 * x3
+        a4 += w0 * x4
+        a5 += w0 * x5
+        a6 += w0 * x6
+        a7 += w0 * x7
+    r0 = tl.sum(a0, axis=0)
+    r1 = tl.sum(a1, axis=0)
+    r2 = tl.sum(a2, axis=0)
+    r3 = tl.sum(a3, axis=0)
+    r4 = tl.sum(a4, axis=0)
+    r5 = tl.sum(a5, axis=0)
+    r6 = tl.sum(a6, axis=0)
+    r7 = tl.sum(a7, axis=0)
+    if not OUT_FP32:
+        r0 = r0.to(tl.bfloat16)
+        r1 = r1.to(tl.bfloat16)
+        r2 = r2.to(tl.bfloat16)
+        r3 = r3.to(tl.bfloat16)
+        r4 = r4.to(tl.bfloat16)
+        r5 = r5.to(tl.bfloat16)
+        r6 = r6.to(tl.bfloat16)
+        r7 = r7.to(tl.bfloat16)
+    tl.store(out_ptr + (m0 + 0).to(tl.int64) * stride_om + n0, r0, mask=v0 & nv0)
+    tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + n0, r1, mask=v1 & nv0)
+    tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + n0, r2, mask=v2 & nv0)
+    tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + n0, r3, mask=v3 & nv0)
+    tl.store(out_ptr + (m0 + 4).to(tl.int64) * stride_om + n0, r4, mask=v4 & nv0)
+    tl.store(out_ptr + (m0 + 5).to(tl.int64) * stride_om + n0, r5, mask=v5 & nv0)
+    tl.store(out_ptr + (m0 + 6).to(tl.int64) * stride_om + n0, r6, mask=v6 & nv0)
+    tl.store(out_ptr + (m0 + 7).to(tl.int64) * stride_om + n0, r7, mask=v7 & nv0)
+
+
+def sm80_bf16_gemv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out_fp32: bool = False,
+) -> torch.Tensor:
+    """Lossless sm_80 small-M BF16 GEMV with exact FP32 accumulation."""
+    M, K = x.shape
+    N, _ = weight.shape
+    out = torch.empty(
+        (M, N),
+        dtype=torch.float32 if out_fp32 else torch.bfloat16,
+        device=x.device,
+    )
+    if M == 0 or N == 0:
+        return out
+    bm = 1 if M == 1 else (4 if M <= 4 else 8)
+    if N <= 768 and K >= 1024:
+        # Few, long rows: one output column a program, wide K blocks.
+        bn = 1
+        bk, num_warps = (1024, 4) if M <= 8 else (512, 2)
+    else:
+        bn = 1 if (bm == 8 or N <= 256) else 2
+        bk = 256
+        num_warps = 1
+    grid = (triton.cdiv(N, bn), triton.cdiv(M, bm))
+    _sm80_bf16_gemv_1d_kernel[grid](
+        x,
+        weight,
+        out,
+        M,
+        N,
+        K,
+        x.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        OUT_FP32=out_fp32,
+        K_DIVISIBLE=(K % bk == 0),
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    return out
+
+
+def sm80_bf16_router_gemv_impl(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    if (
+        x.shape[0] <= _SM80_ROUTER_MAX_M
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and x.stride(-1) == 1
+    ):
+        return sm80_bf16_gemv(x, weight, out_fp32=True)
+    return torch.mm(x, weight.T, out_dtype=torch.float32)
+
+
+def sm80_bf16_router_gemv_fake(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="sm80_bf16_router_gemv",
+    op_func=sm80_bf16_router_gemv_impl,
+    fake_impl=sm80_bf16_router_gemv_fake,
+)
+
+
 def cuda_skinny_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
+    if (
+        _is_sm80()
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and x.stride(-1) == 1
+        and x.shape[0] <= _SM80_SKINNY_DEFAULT_MAX_M
+    ):
+        return sm80_bf16_gemv(x, weight, out_fp32=False)
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         row_stride_ok,
         shape_dynamic_skinny_gemm,
@@ -682,13 +1026,24 @@ direct_register_custom_op(
 
 def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
-        get_skinny_gemm_plan,
-    )
-
     weight = layer.weight
     if weight.ndim != 2:
         return
+
+    if (
+        _is_sm80()
+        and not envs.VLLM_BATCH_INVARIANT
+        and weight.dtype == torch.bfloat16
+        and getattr(layer, "bias", None) is None
+        and weight.shape[1] % 8 == 0
+        and weight.shape[0] * weight.shape[1] <= _SM80_SKINNY_MAX_WEIGHT_ELEMS
+    ):
+        layer.use_skinny_gemm = True
+        return
+
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+        get_skinny_gemm_plan,
+    )
 
     if (
         not envs.VLLM_BATCH_INVARIANT
