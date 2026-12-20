@@ -64,6 +64,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.models.mistral.mistral_large5.nvidia.cute_dsl_moe import override_clc
+from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe import (
     FlashInferCuteDSLMxfp4Experts,
 )
@@ -114,7 +115,7 @@ class _OverlapPolicy:
 
 
 CONFIGS_DIR = Path(__file__).with_name("routed_moe_overlap_configs")
-_SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts,)
+_SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts, MarlinExperts)
 
 
 def _config_device_name() -> str:
@@ -177,6 +178,12 @@ def _policy_for(experts_cls: type | None, moe_config: Any) -> _OverlapPolicy | N
     else:
         path = CONFIGS_DIR / file_name
     if not path.is_file():
+        if experts_cls is MarlinExperts:
+            return _OverlapPolicy(
+                side_all_reduce_max_tokens=0,
+                green_min_tokens=10**9,
+                clc_min_tokens=10**9,
+            )
         logger.warning_once(
             "Routed MoE side stream disabled: no overlap config %s.", path
         )
@@ -452,6 +459,8 @@ class RoutedMoEOverlap:
         # Read at forward time; the runner asserts that its kernel does not
         # reduce the output either.
         runner.moe_config.skip_final_all_reduce = True
+        if experts_cls is MarlinExperts:
+            runner.moe_config.skip_workspace_manager = True
         _install_main_stream_priority()
         _install_node_priorities()
         name = f"{prefix}.routed_moe_overlap"

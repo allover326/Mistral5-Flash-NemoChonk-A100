@@ -297,11 +297,17 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
             quant_config is not None
             and moe_config.moe_backend == "auto"
             and current_platform.is_cuda()
-            # sm_80 patch: the A100 takes the Hopper (Humming) path.
-            and (
-                current_platform.is_device_capability(90)
-                or current_platform.is_device_capability(80)
-            )
+            # sm_80 patch: default to Marlin (with fused Triton CLAMPED_RELU2_NO_MUL),
+            # overridable via VLLM_ML5_SM80_MOE_BACKEND=humming for A/B testing.
+            and current_platform.is_device_capability(80)
+        ):
+            import os
+            moe_config.moe_backend = os.environ.get("VLLM_ML5_SM80_MOE_BACKEND", "marlin")
+        elif (
+            quant_config is not None
+            and moe_config.moe_backend == "auto"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(90)
         ):
             moe_config.moe_backend = "humming"
         if (

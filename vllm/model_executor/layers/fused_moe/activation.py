@@ -135,6 +135,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -411,6 +412,12 @@ def apply_moe_activation(
         else:
             F.relu(input, inplace=True)
             torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        limit = config.activation_clamped_relu2_limit
+        assert limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
+        )
+        _clamped_relu2_no_mul_triton(output, input, float(limit))
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 
@@ -456,4 +463,55 @@ def situ_and_mul_quant(
         group_size,
         num_valid_tokens,
         topk,
+    )
+
+
+from vllm.triton_utils import tl as _tl, triton as _triton
+
+
+@_triton.jit
+def _clamped_relu2_no_mul_kernel(
+    out_ptr,
+    in_ptr,
+    n_elements,
+    clamp_scale: float,
+    inv_clamp_scale: float,
+    BLOCK: _tl.constexpr,
+):
+    pid = _tl.program_id(0)
+    offs = pid.to(_tl.int64) * BLOCK + _tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = _tl.load(in_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+    z = x * inv_clamp_scale
+    # Exact tanh(z) without NaN/inf overflow:
+    # For |z| > 10.0, tanh(z) == sign(z) in fp32/bf16.
+    t = _tl.extra.cuda.libdevice.tanh(z)
+    clamped = (clamp_scale * t).to(out_ptr.dtype.element_ty)
+    r = _tl.maximum(clamped.to(_tl.float32), 0.0)
+    y = (r * r).to(out_ptr.dtype.element_ty)
+    _tl.store(out_ptr + offs, y, mask=mask)
+
+
+def _clamped_relu2_no_mul_triton(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    clamp_scale: float,
+) -> None:
+    """Fused 1-pass tanh-clamped squared ReLU matching ML5 BF16 rounding."""
+    n = input.numel()
+    if n == 0:
+        return
+    assert input.is_contiguous() and output.is_contiguous(), (
+        "clamped_relu2_no_mul requires contiguous buffers"
+    )
+    BLOCK = 1024
+    grid = ((n + BLOCK - 1) // BLOCK,)
+    _clamped_relu2_no_mul_kernel[grid](
+        output,
+        input,
+        n,
+        clamp_scale,
+        1.0 / clamp_scale,
+        BLOCK=BLOCK,
+        num_warps=4,
     )

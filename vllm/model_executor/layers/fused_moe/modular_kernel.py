@@ -1392,6 +1392,40 @@ class FusedMoEKernelModularImpl:
             fused_out = _resize_cache(common_workspace, fused_out_shape)
             return workspace13, workspace2, fused_out, False
 
+        if getattr(self.fused_experts.moe_config, "skip_workspace_manager", False):
+            # Side-stream MoE overlap (e.g. MarlinExperts on sm_80): reuse a
+            # grow-only pair of scratch tensors keyed by (device, dtype) so it
+            # never aliases main-stream workspace_manager buffers and never
+            # fragments the CUDA caching allocator with per-layer torch.empty.
+            w2_numel = max(1, prod(workspace2_shape))
+            cache = globals().setdefault("_SIDE_WORKSPACES", {})
+            key = (device, workspace_dtype)
+            prev_common, prev_w2 = cache.get(key, (None, None))
+            if prev_common is None or prev_common.numel() < max_shape_size:
+                cache[key] = (None, prev_w2)
+                prev_common = None
+                prev_common = torch.empty(
+                    (max_shape_size,), dtype=workspace_dtype, device=device
+                )
+            if prev_w2 is None or prev_w2.numel() < w2_numel:
+                cache[key] = (prev_common, None)
+                prev_w2 = None
+                prev_w2 = torch.empty(
+                    (w2_numel,), dtype=workspace_dtype, device=device
+                )
+            cache[key] = (prev_common, prev_w2)
+            workspace13 = _resize_cache(prev_common, workspace13_shape)
+            workspace2 = _resize_cache(prev_w2, workspace2_shape)
+            if fused_out_alias is None:
+                fused_out = _resize_cache(prev_common, fused_out_shape)
+            else:
+                assert fused_out_alias.shape == fused_out_shape
+                assert fused_out_alias.dtype == workspace_dtype
+                assert fused_out_alias.device == device
+                assert fused_out_alias.is_contiguous()
+                fused_out = fused_out_alias
+            return workspace13, workspace2, fused_out, fused_out_alias is not None
+
         common_workspace, workspace2 = current_workspace_manager().get_simultaneous(
             ((max_shape_size,), workspace_dtype),
             (workspace2_shape, workspace_dtype),
